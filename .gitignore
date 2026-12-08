@@ -46,3 +46,17 @@ next-env.d.ts
 Thumbs.dbстатуй тичер план/
 .env*
 supabase/.temp/
+
+# Local secrets, dumps, and runtime logs
+*.log
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.p12
+*.pfx
+*.key
+/backups/
+/logs/

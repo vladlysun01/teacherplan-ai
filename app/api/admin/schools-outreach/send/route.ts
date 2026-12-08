@@ -1,27 +1,11 @@
-/**
- * app/api/admin/schools-outreach/send/route.ts
- *
- * Ручна відправка пропозиції TeacherPlan AI обраній пачці шкіл через
- * Resend. Дані школи (buyers) і журнал відправок (school_outreach_log)
- * читаються/пишуться напряму в базу tender-intel (окремий Supabase-проєкт,
- * дані там і лишаються).
- *
- * Свідомо БЕЗ автоматичного/масового режиму без огляду — адмін щоразу
- * сам бачить список і сам тисне "Відправити".
- */
-
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { isAdminEmail } from "@/lib/admin";
+import { callTenderOutreach } from "@/lib/tender-outreach";
 
 const supabaseAuth = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
-
-const tenderIntelDb = createClient(
-  process.env.TENDER_INTEL_SUPABASE_URL!,
-  process.env.TENDER_INTEL_SUPABASE_SERVICE_ROLE_KEY!
 );
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY!;
@@ -38,8 +22,7 @@ async function sendEmail(to: string, subject: string, html: string) {
     body: JSON.stringify({ from: FROM_EMAIL, to, subject, html }),
   });
   if (!res.ok) {
-    const body = await res.text();
-    throw new Error(body || `Resend помилка ${res.status}`);
+    throw new Error(`Помилка доставки (${res.status})`);
   }
 }
 
@@ -54,21 +37,23 @@ export async function POST(request: NextRequest) {
   }
 
   const { buyerIds, subject, bodyHtml } = await request.json();
-  if (!Array.isArray(buyerIds) || buyerIds.length === 0) {
+  if (!Array.isArray(buyerIds) || buyerIds.length === 0 || buyerIds.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))) {
     return NextResponse.json({ error: "Не обрано жодної школи" }, { status: 400 });
   }
-  if (!subject || !bodyHtml) {
+  if (typeof subject !== "string" || typeof bodyHtml !== "string" || !subject || !bodyHtml || subject.length > 500 || bodyHtml.length > 100000) {
     return NextResponse.json({ error: "Тема й текст листа обов'язкові" }, { status: 400 });
   }
   if (buyerIds.length > 250) {
     return NextResponse.json({ error: "За раз можна не більше 250 — розбий на кілька пачок" }, { status: 400 });
   }
 
-  const { data: schools, error } = await tenderIntelDb
-    .from("buyers")
-    .select("id, name, contact_name, contact_email")
-    .in("id", buyerIds);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  type School = { id: string; name: string; contact_name: string | null; contact_email: string | null };
+  let schools: School[];
+  try {
+    ({ schools } = await callTenderOutreach<{ schools: School[] }>("recipients", { buyerIds }));
+  } catch {
+    return NextResponse.json({ error: "Дані шкіл тимчасово недоступні" }, { status: 502 });
+  }
 
   const results: { buyerId: string; email: string; status: "sent" | "failed"; error?: string }[] = [];
 
@@ -87,10 +72,15 @@ export async function POST(request: NextRequest) {
     await new Promise((r) => setTimeout(r, 150));
   }
 
-  await tenderIntelDb.from("school_outreach_log").insert(
-    results.map((r) => ({ buyer_id: r.buyerId, email: r.email, status: r.status, error: r.error ?? null }))
-  );
+  let logSaved = true;
+  try {
+    await callTenderOutreach("record", {
+      items: results.filter((r) => r.email).map(({ buyerId, status }) => ({ buyerId, status })),
+    });
+  } catch {
+    logSaved = false;
+  }
 
   const sentCount = results.filter((r) => r.status === "sent").length;
-  return NextResponse.json({ sentCount, failedCount: results.length - sentCount, results });
+  return NextResponse.json({ sentCount, failedCount: results.length - sentCount, results, logSaved });
 }

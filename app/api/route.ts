@@ -24,9 +24,9 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    const { data: { session } } = await supabase.auth.getSession();
+    const { data: { user }, error: authError } = await supabase.auth.getUser();
 
-    if (!session) {
+    if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
@@ -36,7 +36,7 @@ export async function POST(request: NextRequest) {
     const { data: profile } = await supabase
       .from('profiles')
       .select('subscription_tier, documents_this_month')
-      .eq('id', session.user.id)
+      .eq('id', user.id)
       .single();
 
     if (profile?.subscription_tier === 'free' && (profile.documents_this_month || 0) >= 3) {
@@ -50,7 +50,7 @@ export async function POST(request: NextRequest) {
     const { data: document, error: docError } = await supabase
       .from('documents')
       .insert({
-        user_id: session.user.id,
+        user_id: user.id,
         title: `Календарний план ${settings.class} клас ${settings.subject}`,
         type: 'calendar_plan',
         settings: settings,
@@ -83,10 +83,10 @@ export async function POST(request: NextRequest) {
 
     // Збереження HTML як файл
     const fileName = `${document.id}.html`;
-    const { data: uploadData, error: uploadError } = await supabase
+    const { error: uploadError } = await supabase
       .storage
       .from('documents')
-      .upload(`${session.user.id}/${fileName}`, html, {
+      .upload(`${user.id}/${fileName}`, html, {
         contentType: 'text/html',
         upsert: true
       });
@@ -96,18 +96,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: uploadError.message }, { status: 500 });
     }
 
-    // Отримання публічного URL
-    const { data: urlData } = supabase
-      .storage
-      .from('documents')
-      .getPublicUrl(`${session.user.id}/${fileName}`);
+    const fileUrl = `/api/documents/download?id=${document.id}`;
 
     // Оновлення документа
     await supabase
       .from('documents')
       .update({ 
         status: 'ready',
-        file_url: urlData.publicUrl,
+        file_url: fileUrl,
+        metadata: { storagePath: `${user.id}/${fileName}`, downloadName: fileName },
         file_size_mb: html.length / (1024 * 1024)
       })
       .eq('id', document.id);
@@ -119,13 +116,13 @@ export async function POST(request: NextRequest) {
         .update({ 
           documents_this_month: (profile.documents_this_month || 0) + 1 
         })
-        .eq('id', session.user.id);
+        .eq('id', user.id);
     }
 
     return NextResponse.json({ 
       success: true,
       documentId: document.id,
-      fileUrl: urlData.publicUrl
+      fileUrl
     });
   } catch (error) {
     console.error('Generation error:', error);
