@@ -1,5 +1,7 @@
 // Force rebuild - v2
 import { NextRequest, NextResponse } from "next/server";
+import { randomUUID } from "node:crypto";
+import { getRequestUser } from "@/lib/request-user";
 import { createClient } from "@supabase/supabase-js";
 import { isMaintenanceModeOn, canBypassMaintenance } from "@/lib/admin";
 
@@ -8,18 +10,13 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 
 export async function POST(request: NextRequest) {
   try {
-    const formData = await request.json();
-    const userId = formData.userId;
-    
-    console.log("📝 Генерація документа:", formData.subject, formData.class);
-    console.log("👤 User ID:", userId);
-    
-    if (!userId) {
-      return NextResponse.json(
-        { success: false, error: "Необхідна авторизація" },
-        { status: 401 }
-      );
+    const user = await getRequestUser();
+    if (!user) {
+      return NextResponse.json({ success: false, error: "Необхідна авторизація" }, { status: 401 });
     }
+    const formData = await request.json();
+    const userId = user.id;
+    delete formData.userId;
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
@@ -42,7 +39,6 @@ export async function POST(request: NextRequest) {
     // окрім адміна й тестових акаунтів. Перевірка тут — справжня; та, що
     // на фронтенді, лише вимикає кнопку заздалегідь.
     if (isMaintenanceModeOn() && !canBypassMaintenance(profile.email)) {
-      console.log("🚧 Режим тестування: генерацію тимчасово призупинено для", profile.email);
       return NextResponse.json(
         {
           success: false,
@@ -54,7 +50,6 @@ export async function POST(request: NextRequest) {
     }
 
     if (profile.credits < 1) {
-      console.log("⚠️ Недостатньо кредитів. Поточний баланс:", profile.credits);
       return NextResponse.json(
         { 
           success: false, 
@@ -66,7 +61,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log("✅ Кредитів достатньо. Поточний баланс:", profile.credits);
 
     const { data: spendResult, error: spendError } = await supabase.rpc('spend_credit', {
       p_user_id: userId,
@@ -81,7 +75,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log("💳 Кредит витрачено успішно! Новий баланс:", profile.credits - 1);
     
     let lessons = [];
     let planSettings = formData;
@@ -295,7 +288,8 @@ export async function POST(request: NextRequest) {
       // українська назва предмету лишається окремо в documents.title для
       // показу користувачу, а сам шлях у сховищі — лише безпечні символи.
       const safeClass = String(finalData.class ?? "").replace(/[^a-zA-Z0-9]/g, "") || "0";
-      const fileName = `${userId}/${Date.now()}-${safeClass}.docx`;
+      const documentId = randomUUID();
+      const fileName = `${userId}/${documentId}-${safeClass}.docx`;
 
       const { error: uploadError } = await supabase.storage
         .from("documents")
@@ -306,44 +300,30 @@ export async function POST(request: NextRequest) {
 
       if (uploadError) throw new Error("Не вдалось завантажити файл: " + uploadError.message);
 
-      // download: без цього параметра публічне посилання не має заголовку
-      // Content-Disposition: attachment — Safari намагається відкрити .docx
-      // як сторінку прямо в новій вкладці, не вміє його показати і лишає
-      // порожній about:blank ("документ не скачується"). З download=<назва>
-      // сервер віддає файл із attachment-заголовком, і браузер завжди качає.
       const downloadName = `Календарний_план_${formData.subject}_${finalData.class}_клас.docx`;
-      const { data: publicUrlData } = supabase.storage
-        .from("documents")
-        .getPublicUrl(fileName, { download: downloadName });
-      const documentUrl = publicUrlData.publicUrl;
+      const documentUrl = `/api/documents/download?id=${documentId}`;
 
       const { data: document, error: insertError } = await supabase
         .from("documents")
         .insert({
+          id: documentId,
           user_id: userId,
           title: `Календарний план: ${formData.subject} ${formData.class} клас`,
           type: "calendar_plan",
           status: "ready",
           file_url: documentUrl,
           generation_params: formData,
-          metadata: { storagePath: fileName },
+          metadata: { storagePath: fileName, downloadName },
           credits_used: 1
         })
         .select()
         .single();
 
-      if (insertError) {
-        console.error("❌ Помилка збереження в БД:", insertError);
-        return NextResponse.json({
-          success: true,
-          documentUrl,
-          creditsRemaining: profile.credits - 1,
-          message: "Документ успішно згенеровано!"
-        });
+      if (insertError || !document) {
+        const { error: cleanupError } = await supabase.storage.from("documents").remove([fileName]);
+        if (cleanupError) console.error("Could not remove an orphan document", cleanupError.name);
+        throw new Error("Не вдалося зберегти документ");
       }
-
-      console.log("✅ Документ збережено в БД:", document?.id);
-
       return NextResponse.json({
         success: true,
         documentId: document?.id,
@@ -371,7 +351,7 @@ export async function POST(request: NextRequest) {
     console.error("❌ Загальна помилка генерації:", error);
     return NextResponse.json({ 
       success: false,
-      error: error.message || "Невідома помилка генерації"
+      error: "Не вдалося згенерувати документ"
     }, { status: 500 });
   }
 }

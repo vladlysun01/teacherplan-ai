@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@supabase/ssr";
+import { getRequestUser } from "@/lib/request-user";
 import { createClient } from "@supabase/supabase-js";
-import { cookies } from "next/headers";
 
 // Same-origin проксі для скачування .docx.
 //
@@ -25,26 +24,8 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Не вказано id документа" }, { status: 400 });
     }
 
-    const cookieStore = await cookies();
-    const supabaseAuth = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() {
-            return cookieStore.getAll();
-          },
-          setAll(cookiesToSet) {
-            cookiesToSet.forEach(({ name, value, options }) => {
-              cookieStore.set(name, value, options);
-            });
-          },
-        },
-      }
-    );
-
-    const { data: { session } } = await supabaseAuth.auth.getSession();
-    if (!session) {
+    const user = await getRequestUser();
+    if (!user) {
       return NextResponse.json({ error: "Необхідна авторизація" }, { status: 401 });
     }
 
@@ -59,15 +40,26 @@ export async function GET(request: NextRequest) {
       .from("documents")
       .select("title, file_url, metadata")
       .eq("id", documentId)
-      .eq("user_id", session.user.id)
+      .eq("user_id", user.id)
       .single();
 
     if (docError || !doc) {
       return NextResponse.json({ error: "Документ не знайдено" }, { status: 404 });
     }
 
-    const storagePath = (doc.metadata as { storagePath?: string } | null)?.storagePath;
-    if (!storagePath) {
+    const metadata = doc.metadata as { storagePath?: string; downloadName?: string } | null;
+    let storagePath = metadata?.storagePath;
+    if (!storagePath && doc.file_url) {
+      const legacyUrl = new URL(doc.file_url, request.url);
+      const legacyPrefix = "/storage/v1/object/public/documents/";
+      if (legacyUrl.origin === new URL(process.env.NEXT_PUBLIC_SUPABASE_URL!).origin &&
+          legacyUrl.pathname.startsWith(legacyPrefix)) {
+        storagePath = decodeURIComponent(legacyUrl.pathname.slice(legacyPrefix.length));
+      }
+    }
+    const prefix = `${user.id}/`;
+    if (typeof storagePath !== "string" || !storagePath.startsWith(prefix) ||
+        !/^[a-zA-Z0-9_-]+\.(?:docx|html)$/.test(storagePath.slice(prefix.length))) {
       return NextResponse.json({ error: "Файл документа недоступний" }, { status: 404 });
     }
 
@@ -79,12 +71,11 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Не вдалось завантажити файл" }, { status: 500 });
     }
 
-    // Оригінальне ім'я файлу вже підібране при генерації (лежить у query
-    // параметрі старого publicUrl) — перевикористовуємо його, щоб не
-    // дублювати логіку формування назви.
-    const nameFromOldUrl = doc.file_url ? new URL(doc.file_url).searchParams.get("download") : null;
-    const downloadName = nameFromOldUrl || `${doc.title}.docx`;
+    const downloadName = typeof metadata?.downloadName === "string"
+      ? metadata.downloadName
+      : `${doc.title}.docx`;
 
+    const isHtml = storagePath.endsWith(".html");
     const buffer = await fileBlob.arrayBuffer();
 
     // Content-Length НЕ виставляємо вручну: якщо Vercel/CDN поверх стискає
@@ -96,8 +87,9 @@ export async function GET(request: NextRequest) {
     // (або віддасть chunked) узгоджено з фактичним тілом.
     return new NextResponse(buffer, {
       headers: {
-        "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "Content-Disposition": `attachment; filename="document.docx"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+        "Content-Type": isHtml ? "application/octet-stream" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": `attachment; filename="${isHtml ? "document.html" : "document.docx"}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
         "Cache-Control": "private, no-store",
       },
     });

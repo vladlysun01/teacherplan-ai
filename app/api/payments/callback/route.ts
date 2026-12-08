@@ -19,7 +19,6 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     
-    console.log('📥 WayForPay Callback received:', body);
 
     // Verify signature
     const isValid = verifySignature(body);
@@ -32,14 +31,13 @@ export async function POST(request: Request) {
       );
     }
 
-    console.log('✅ Signature verified');
 
     const {
       orderReference,
       transactionStatus,
       amount,
-      cardPan,
-      authCode,
+
+
       reasonCode,
       reason,
     } = body;
@@ -52,19 +50,13 @@ export async function POST(request: Request) {
       .single();
 
     if (paymentError || !payment) {
-      console.error('❌ Payment not found:', orderReference, paymentError);
+      console.error('❌ Payment not found:');
       return NextResponse.json(
         { error: 'Payment not found' },
         { status: 404 }
       );
     }
 
-    console.log('💳 Payment found:', {
-      user_id: payment.user_id,
-      credits: payment.credits,
-      amount: payment.amount,
-      current_status: payment.status
-    });
 
     // ⚠️ ЗАХИСТ ВІД ПОДВІЙНОГО НАРАХУВАННЯ: WayForPay може надіслати цей
     // callback повторно (мережеві збої, повільна відповідь з нашого боку,
@@ -77,7 +69,6 @@ export async function POST(request: Request) {
     // ОДИН виклик — усі наступні побачать affected rows = 0 і вийдуть,
     // не чіпаючи кредити вдруге.
     if (payment.status !== 'pending') {
-      console.log('⏭️ Payment already processed, skipping (status:', payment.status, ') — acking anyway so WayForPay stops retrying');
       return NextResponse.json({
         orderReference,
         status: 'accept',
@@ -89,8 +80,8 @@ export async function POST(request: Request) {
     const updateData: any = {
       status: transactionStatus === TRANSACTION_STATUS.APPROVED ? 'completed' : 'failed',
       transaction_status: transactionStatus,
-      card_pan: cardPan,
-      auth_code: authCode,
+
+
       reason_code: reasonCode,
       reason: reason,
       updated_at: new Date().toISOString(),
@@ -104,7 +95,7 @@ export async function POST(request: Request) {
       .select('id');
 
     if (updateError) {
-      console.error('❌ Failed to update payment:', updateError);
+      console.error('❌ Failed to update payment:');
       return NextResponse.json(
         { error: 'Failed to update payment' },
         { status: 500 }
@@ -115,7 +106,6 @@ export async function POST(request: Request) {
       // Хтось інший (паралельний виклик цього ж вебхука) щойно забрав
       // цей платіж собі між нашим SELECT і цим UPDATE — не наш випадок,
       // кредити вже нараховує той, інший запит.
-      console.log('⏭️ Lost the race to process this payment, skipping credit — acking anyway');
       return NextResponse.json({
         orderReference,
         status: 'accept',
@@ -123,11 +113,9 @@ export async function POST(request: Request) {
       });
     }
 
-    console.log('✅ Payment status updated to:', updateData.status);
 
     // If payment approved - add credits to user
     if (transactionStatus === TRANSACTION_STATUS.APPROVED) {
-      console.log('💰 Payment approved, adding credits...');
 
       // Get current credits
       const { data: profile, error: profileError } = await supabase
@@ -137,29 +125,20 @@ export async function POST(request: Request) {
         .single();
 
       if (profileError) {
-        console.error('❌ Failed to get user profile:', profileError);
+        console.error('❌ Failed to get user profile:');
         return NextResponse.json(
           { error: 'Failed to get user profile' },
           { status: 500 }
         );
       }
 
-      console.log('👤 Current user profile:', {
-        id: profile?.id,
-        current_credits: profile?.credits || 0
-      });
 
       const currentCredits = profile?.credits || 0;
       const newCredits = currentCredits + payment.credits;
 
-      console.log('💎 Credits calculation:', {
-        current: currentCredits,
-        adding: payment.credits,
-        new_total: newCredits
-      });
 
       // Update user credits
-      const { data: updatedProfile, error: creditsError } = await supabase
+      const { error: creditsError } = await supabase
         .from('profiles')
         .update({ credits: newCredits })
         .eq('id', payment.user_id)
@@ -167,18 +146,13 @@ export async function POST(request: Request) {
         .single();
 
       if (creditsError) {
-        console.error('❌ Failed to add credits:', creditsError);
+        console.error('❌ Failed to add credits:');
         return NextResponse.json(
           { error: 'Failed to add credits' },
           { status: 500 }
         );
       }
 
-      console.log('✅ Credits updated successfully!', {
-        old: currentCredits,
-        new: updatedProfile?.credits,
-        expected: newCredits
-      });
 
       // Create transaction record
       const { error: transactionError } = await supabase
@@ -194,12 +168,10 @@ export async function POST(request: Request) {
         });
 
       if (transactionError) {
-        console.error('❌ Failed to create transaction:', transactionError);
+        console.error('❌ Failed to create transaction:');
         // Don't return error - credits already added
       }
 
-      console.log(`✅ Added ${payment.credits} credits to user ${payment.user_id}`);
-      console.log(`💳 New balance: ${newCredits} credits`);
 
       // Реферальний бонус: якщо це перша успішна оплата цього користувача
       // і його привів реферер, нагороджуємо обох. Не блокує основну
@@ -208,10 +180,8 @@ export async function POST(request: Request) {
       try {
         await maybeRewardReferral(supabase, payment.user_id);
       } catch (referralError) {
-        console.error('❌ Referral reward error (payment itself succeeded):', referralError);
+        console.error('❌ Referral reward error (payment itself succeeded):');
       }
-    } else {
-      console.log(`❌ Payment declined: ${reason} (${reasonCode})`);
     }
 
     // Return success response to WayForPay
@@ -222,9 +192,9 @@ export async function POST(request: Request) {
     });
 
   } catch (error: any) {
-    console.error('❌ Callback error:', error);
+    console.error('❌ Callback error:');
     return NextResponse.json(
-      { error: error.message || 'Internal server error' },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }
